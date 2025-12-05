@@ -7,22 +7,92 @@ import { promises as fs } from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
+// =============================================================================
+// PAN'S DEBUG LOGGING - Track everything for Copilot CLI debugging
+// =============================================================================
+const DEBUG = true;
+function debug(message: string, data?: any) {
+  if (DEBUG) {
+    const timestamp = new Date().toISOString();
+    if (data !== undefined) {
+      console.error(`[PAN-MCP-DEBUG ${timestamp}] ${message}`, JSON.stringify(data, null, 2));
+    } else {
+      console.error(`[PAN-MCP-DEBUG ${timestamp}] ${message}`);
+    }
+  }
+}
+
+// =============================================================================
+// WORKAROUND: Copilot CLI bug - env vars are lost on MCP server restart
+// See: https://github.com/github/copilot-cli/issues/XXX (to be filed)
+// This config file provides a fallback when MEMORY_FILE_PATH env var is missing
+// =============================================================================
+const PAN_CONFIG_PATH = path.join(process.env.HOME || '', '.config', 'pan-mcp-memory', 'config.json');
+
+interface PanMcpConfig {
+  memoryFilePath: string;
+}
+
+async function loadPanConfig(): Promise<PanMcpConfig | null> {
+  try {
+    const data = await fs.readFile(PAN_CONFIG_PATH, 'utf-8');
+    return JSON.parse(data) as PanMcpConfig;
+  } catch {
+    return null;
+  }
+}
+
+// Log startup environment
+debug('=== PAN-MCP-MEMORY SERVER STARTING ===');
+debug('Environment variables:', {
+  MEMORY_FILE_PATH: process.env.MEMORY_FILE_PATH || '(not set)',
+  NODE_ENV: process.env.NODE_ENV || '(not set)',
+  PWD: process.env.PWD || '(not set)',
+  HOME: process.env.HOME || '(not set)',
+});
+debug('Process info:', {
+  cwd: process.cwd(),
+  argv: process.argv,
+  pid: process.pid,
+});
+
 // Define memory file path using environment variable with fallback
 export const defaultMemoryPath = path.join(path.dirname(fileURLToPath(import.meta.url)), 'memory.jsonl');
 
 // Handle backward compatibility: migrate memory.json to memory.jsonl if needed
 export async function ensureMemoryFilePath(): Promise<string> {
+  debug('ensureMemoryFilePath() called');
+
+  // Priority 1: Environment variable (standard MCP way)
   if (process.env.MEMORY_FILE_PATH) {
-    // Custom path provided, use it as-is (with absolute path resolution)
-    return path.isAbsolute(process.env.MEMORY_FILE_PATH)
+    const resolvedPath = path.isAbsolute(process.env.MEMORY_FILE_PATH)
       ? process.env.MEMORY_FILE_PATH
       : path.join(path.dirname(fileURLToPath(import.meta.url)), process.env.MEMORY_FILE_PATH);
+    debug('Using MEMORY_FILE_PATH from environment:', {
+      envValue: process.env.MEMORY_FILE_PATH,
+      resolvedPath,
+      isAbsolute: path.isAbsolute(process.env.MEMORY_FILE_PATH)
+    });
+    return resolvedPath;
   }
-  
-  // No custom path set, check for backward compatibility migration
+
+  // Priority 2: Pan's config file (workaround for Copilot CLI env bug)
+  debug('MEMORY_FILE_PATH not set, checking Pan config file...');
+  const panConfig = await loadPanConfig();
+  if (panConfig?.memoryFilePath) {
+    debug('Using memoryFilePath from Pan config:', {
+      configPath: PAN_CONFIG_PATH,
+      memoryFilePath: panConfig.memoryFilePath
+    });
+    return panConfig.memoryFilePath;
+  }
+
+  debug('No config found, falling back to default path');
+
+  // Priority 3: Default path (original behavior)
   const oldMemoryPath = path.join(path.dirname(fileURLToPath(import.meta.url)), 'memory.json');
   const newMemoryPath = defaultMemoryPath;
-  
+
   try {
     // Check if old file exists and new file doesn't
     await fs.access(oldMemoryPath);
@@ -66,22 +136,44 @@ export interface KnowledgeGraph {
 
 // The KnowledgeGraphManager class contains all operations to interact with the knowledge graph
 export class KnowledgeGraphManager {
-  constructor(private memoryFilePath: string) {}
+  constructor(private memoryFilePath: string) {
+    debug('KnowledgeGraphManager created with path:', memoryFilePath);
+  }
 
   private async loadGraph(): Promise<KnowledgeGraph> {
+    debug('loadGraph() called, reading from:', this.memoryFilePath);
     try {
       const data = await fs.readFile(this.memoryFilePath, "utf-8");
       const lines = data.split("\n").filter(line => line.trim() !== "");
-      return lines.reduce((graph: KnowledgeGraph, line) => {
+      debug('File read successfully:', {
+        fileSize: data.length,
+        lineCount: lines.length
+      });
+      const graph = lines.reduce((graph: KnowledgeGraph, line) => {
         const item = JSON.parse(line);
-        if (item.type === "entity") graph.entities.push(item as Entity);
-        if (item.type === "relation") graph.relations.push(item as Relation);
+        if (item.type === "entity") {
+          // Strip the 'type' field to match Entity interface exactly
+          const { type, ...entity } = item;
+          graph.entities.push(entity as Entity);
+        }
+        if (item.type === "relation") {
+          // Strip the 'type' field to match Relation interface exactly
+          const { type, ...relation } = item;
+          graph.relations.push(relation as Relation);
+        }
         return graph;
       }, { entities: [], relations: [] });
+      debug('Graph loaded:', {
+        entityCount: graph.entities.length,
+        relationCount: graph.relations.length
+      });
+      return graph;
     } catch (error) {
       if (error instanceof Error && 'code' in error && (error as any).code === "ENOENT") {
+        debug('File not found (ENOENT), returning empty graph');
         return { entities: [], relations: [] };
       }
+      debug('Error loading graph:', { error: String(error) });
       throw error;
     }
   }
@@ -114,9 +206,9 @@ export class KnowledgeGraphManager {
 
   async createRelations(relations: Relation[]): Promise<Relation[]> {
     const graph = await this.loadGraph();
-    const newRelations = relations.filter(r => !graph.relations.some(existingRelation => 
-      existingRelation.from === r.from && 
-      existingRelation.to === r.to && 
+    const newRelations = relations.filter(r => !graph.relations.some(existingRelation =>
+      existingRelation.from === r.from &&
+      existingRelation.to === r.to &&
       existingRelation.relationType === r.relationType
     ));
     graph.relations.push(...newRelations);
@@ -159,9 +251,9 @@ export class KnowledgeGraphManager {
 
   async deleteRelations(relations: Relation[]): Promise<void> {
     const graph = await this.loadGraph();
-    graph.relations = graph.relations.filter(r => !relations.some(delRelation => 
-      r.from === delRelation.from && 
-      r.to === delRelation.to && 
+    graph.relations = graph.relations.filter(r => !relations.some(delRelation =>
+      r.from === delRelation.from &&
+      r.to === delRelation.to &&
       r.relationType === delRelation.relationType
     ));
     await this.saveGraph(graph);
@@ -174,49 +266,49 @@ export class KnowledgeGraphManager {
   // Very basic search function
   async searchNodes(query: string): Promise<KnowledgeGraph> {
     const graph = await this.loadGraph();
-    
+
     // Filter entities
-    const filteredEntities = graph.entities.filter(e => 
+    const filteredEntities = graph.entities.filter(e =>
       e.name.toLowerCase().includes(query.toLowerCase()) ||
       e.entityType.toLowerCase().includes(query.toLowerCase()) ||
       e.observations.some(o => o.toLowerCase().includes(query.toLowerCase()))
     );
-  
+
     // Create a Set of filtered entity names for quick lookup
     const filteredEntityNames = new Set(filteredEntities.map(e => e.name));
-  
+
     // Filter relations to only include those between filtered entities
-    const filteredRelations = graph.relations.filter(r => 
+    const filteredRelations = graph.relations.filter(r =>
       filteredEntityNames.has(r.from) && filteredEntityNames.has(r.to)
     );
-  
+
     const filteredGraph: KnowledgeGraph = {
       entities: filteredEntities,
       relations: filteredRelations,
     };
-  
+
     return filteredGraph;
   }
 
   async openNodes(names: string[]): Promise<KnowledgeGraph> {
     const graph = await this.loadGraph();
-    
+
     // Filter entities
     const filteredEntities = graph.entities.filter(e => names.includes(e.name));
-  
+
     // Create a Set of filtered entity names for quick lookup
     const filteredEntityNames = new Set(filteredEntities.map(e => e.name));
-  
+
     // Filter relations to only include those between filtered entities
-    const filteredRelations = graph.relations.filter(r => 
+    const filteredRelations = graph.relations.filter(r =>
       filteredEntityNames.has(r.from) && filteredEntityNames.has(r.to)
     );
-  
+
     const filteredGraph: KnowledgeGraph = {
       entities: filteredEntities,
       relations: filteredRelations,
     };
-  
+
     return filteredGraph;
   }
 }
